@@ -1049,12 +1049,10 @@ impl WaveEditor {
                 cmds.push(Cmd::Stop);
             }
             if icon_button(ui, size, looping.then_some(ACCENT), "Loop the selection, or everything", |p, c, col| {
-                let body = Rect::from_center_size(c + Vec2::new(0.0, 1.0), Vec2::new(16.0, 10.0));
+                let body = Rect::from_center_size(c + Vec2::new(0.0, 1.0), Vec2::new(17.0, 10.0));
                 p.rect_stroke(body, 4.0, Stroke::new(1.8, col), egui::StrokeKind::Middle);
-                // A gap in the top edge, closed by an arrow head.
-                p.rect_filled(Rect::from_center_size(Pos2::new(c.x + 2.0, body.top()), Vec2::new(6.0, 4.0)), 0.0, p_fill(looping));
                 p.add(Path::convex_polygon(
-                    vec![Pos2::new(c.x + 6.0, body.top() - 3.5), Pos2::new(c.x + 6.0, body.top() + 3.5), Pos2::new(c.x + 11.0, body.top())],
+                    vec![Pos2::new(c.x + 3.0, body.top() - 4.0), Pos2::new(c.x + 3.0, body.top() + 4.0), Pos2::new(c.x + 9.0, body.top())],
                     col,
                     Stroke::NONE,
                 ));
@@ -1761,15 +1759,6 @@ fn start_name(s: StartParam) -> &'static str {
         StartParam::Now => "Now",
         StartParam::OnInput => "On input",
         StartParam::OnPlay => "On play",
-    }
-}
-
-fn p_fill(looping: bool) -> Color32 {
-    if looping {
-        // Matches the active button fill closely enough to read as a gap in the outline.
-        lerp_colour(PANEL, ACCENT, 0.2)
-    } else {
-        PANEL
     }
 }
 
