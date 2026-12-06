@@ -15,6 +15,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const BACKGROUND: Color32 = Color32::from_rgb(18, 22, 28);
+const PANEL: Color32 = Color32::from_rgb(28, 35, 45);
+const PANEL_HI: Color32 = Color32::from_rgb(42, 52, 66);
+const GUTTER: f32 = 46.0;
 const GRAPH: Color32 = Color32::from_rgb(13, 17, 23);
 const GRID: Color32 = Color32::from_rgb(44, 53, 66);
 const LABEL: Color32 = Color32::from_rgb(130, 142, 158);
@@ -143,6 +146,7 @@ pub struct WaveEditor {
     drag: Option<Drag>,
     context_pos: Option<usize>,
     wave: WaveCache,
+    overview: WaveCache,
     spec: SpecCache,
     meters: [[f32; 2]; 2],
     last_frame: Option<Instant>,
@@ -160,7 +164,7 @@ pub struct WaveEditor {
 
 impl WaveEditor {
     fn new(params: Arc<WaveEditorParams>, shared: Arc<Shared>) -> Self {
-        Self {
+        let me = Self {
             params,
             shared,
             gui: None,
@@ -172,6 +176,7 @@ impl WaveEditor {
             drag: None,
             context_pos: None,
             wave: WaveCache::default(),
+            overview: WaveCache::default(),
             spec: SpecCache { key: (0, 0, 0, 0, 0, false), texture: None, built: None },
             meters: [[FLOOR_DB; 2]; 2],
             last_frame: None,
@@ -184,7 +189,8 @@ impl WaveEditor {
             pending: Arc::new(Mutex::new(Vec::new())),
             dialog_open: Arc::new(AtomicBool::new(false)),
             anchor: 0,
-        }
+        };
+        me
     }
 
     fn len(&self) -> usize {
@@ -677,6 +683,136 @@ fn build_lanes(sample: &Sample, start: f64, len: f64, cols: usize) -> Vec<Vec<(f
         .collect()
 }
 
+// ---- Pure layout helpers (tested below) --------------------------------------------------------
+
+/// The visible window as fractions (0..1) of the whole sample, for the overview strip.
+fn window_fractions(start: f64, vlen: f64, len: usize) -> (f32, f32) {
+    let total = len.max(1) as f64;
+    ((start / total).clamp(0.0, 1.0) as f32, ((start + vlen) / total).clamp(0.0, 1.0) as f32)
+}
+
+/// Where the view starts when the overview is clicked at `centre` (a frame): the window is
+/// centred there and kept inside the sample.
+fn view_start_for_centre(centre: f64, vlen: f64, len: usize) -> f64 {
+    (centre - vlen * 0.5).clamp(0.0, (len as f64 - vlen).max(0.0))
+}
+
+/// Amplitude of a dB level, for the grid lines of a waveform lane.
+fn db_amp(db: f32) -> f32 {
+    10f32.powf(db / 20.0)
+}
+
+fn fmt_hz(hz: f32) -> String {
+    if hz >= 1000.0 {
+        format!("{} kHz", hz / 1000.0)
+    } else {
+        format!("{hz} Hz")
+    }
+}
+
+/// Frequency axis ticks between `lo` and `hi` Hz: (position from the bottom, 0 to 1, label).
+fn freq_ticks(natural: bool, lo: f32, hi: f32) -> Vec<(f32, String)> {
+    [50.0f32, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10_000.0, 20_000.0]
+        .into_iter()
+        .filter(|&hz| hz > lo && hz < hi * 0.97)
+        .map(|hz| {
+            let t = if natural { (hz / lo).ln() / (hi / lo).ln() } else { hz / hi };
+            (t, fmt_hz(hz))
+        })
+        .collect()
+}
+
+// ---- Drawing helpers -----------------------------------------------------------------------------
+
+fn lerp_colour(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
+    Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
+}
+
+fn card_frame() -> egui::Frame {
+    egui::Frame::new().fill(PANEL).corner_radius(7.0).inner_margin(egui::Margin::symmetric(5, 3))
+}
+
+fn chip_ui(ui: &mut egui::Ui, text: &str, selected: bool, accent: Color32) -> egui::Response {
+    let colour = if selected { accent } else { Color32::from_gray(205) };
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(12.0), colour);
+    let size = Vec2::new((galley.size().x + 16.0).max(26.0), 22.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let fill = if selected {
+        accent.gamma_multiply(0.20)
+    } else if resp.is_pointer_button_down_on() {
+        PANEL_HI.gamma_multiply(1.3)
+    } else if resp.hovered() {
+        PANEL_HI
+    } else {
+        Color32::TRANSPARENT
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 5.0, fill);
+    if selected {
+        painter.rect_stroke(rect, 5.0, Stroke::new(1.0, accent.gamma_multiply(0.7)), egui::StrokeKind::Inside);
+    }
+    painter.galley(Pos2::new(rect.center().x - galley.size().x * 0.5, rect.center().y - galley.size().y * 0.5), galley, colour);
+    resp
+}
+
+/// A command button: a chip that sends `cmd`.
+fn quick(ui: &mut egui::Ui, cmds: &mut Vec<Cmd>, text: &str, cmd: Cmd, hover: &str) {
+    if chip_ui(ui, text, false, ACCENT).on_hover_text(hover).clicked() {
+        cmds.push(cmd);
+    }
+}
+
+/// A square button with an icon drawn by `paint(painter, centre, colour)`.
+fn icon_button(
+    ui: &mut egui::Ui,
+    size: Vec2,
+    active: Option<Color32>,
+    hover: &str,
+    paint: impl FnOnce(&egui::Painter, Pos2, Color32),
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let painter = ui.painter();
+    let fill = match active {
+        Some(c) => c.gamma_multiply(if resp.hovered() { 0.38 } else { 0.28 }),
+        None if resp.is_pointer_button_down_on() => PANEL_HI.gamma_multiply(1.4),
+        None if resp.hovered() => PANEL_HI,
+        None => PANEL,
+    };
+    painter.rect_filled(rect, 8.0, fill);
+    if let Some(c) = active {
+        painter.rect_stroke(rect, 8.0, Stroke::new(1.0, c.gamma_multiply(0.8)), egui::StrokeKind::Inside);
+    }
+    paint(painter, rect.center(), active.unwrap_or(Color32::from_gray(215)));
+    resp.on_hover_text(hover)
+}
+
+fn item(ui: &mut egui::Ui, cmds: &mut Vec<Cmd>, text: &str, cmd: Cmd) {
+    if ui.button(text).clicked() {
+        cmds.push(cmd);
+        ui.close();
+    }
+}
+
+fn set<P: Param>(setter: &ParamSetter, param: &P, value: P::Plain) {
+    setter.begin_set_parameter(param);
+    setter.set_parameter(param, value);
+    setter.end_set_parameter(param);
+}
+
+/// Runs `add` in a left-to-right row with centred contents inside `rect`.
+fn row(ui: &mut egui::Ui, rect: Rect, add: impl FnOnce(&mut egui::Ui)) {
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+        add(ui);
+    });
+}
+
+fn caption(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).size(10.0).color(LABEL));
+}
+
 impl NiceEguiApp for WaveEditor {
     fn build(
         &mut self,
@@ -688,6 +824,17 @@ impl NiceEguiApp for WaveEditor {
         style.visuals = egui::Visuals::dark();
         style.visuals.panel_fill = BACKGROUND;
         style.visuals.selection.bg_fill = ACCENT.gamma_multiply(0.6);
+        style.visuals.window_fill = PANEL;
+        style.visuals.extreme_bg_color = GRAPH;
+        let w = &mut style.visuals.widgets;
+        for s in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+            s.corner_radius = egui::CornerRadius::same(5);
+        }
+        w.inactive.weak_bg_fill = PANEL;
+        w.inactive.bg_fill = PANEL;
+        w.hovered.weak_bg_fill = PANEL_HI;
+        w.open.weak_bg_fill = PANEL_HI;
+        style.spacing.button_padding = Vec2::new(8.0, 3.0);
         ctx.set_global_style(style);
         self.gui = Some(gui);
         Ok(())
@@ -715,21 +862,36 @@ impl NiceEguiApp for WaveEditor {
         self.handle_keys(&ctx, &mut cmds);
 
         ResizableWindow::new("resize").min_size(Vec2::new(MIN_SIZE.width, MIN_SIZE.height)).show(ui, |ui| {
-            egui::Frame::default().inner_margin(10.0).show(ui, |ui| {
-                self.top_bar(ui, &mut cmds);
-                ui.add_space(4.0);
-                self.tools_bar(ui, &mut cmds);
-                ui.add_space(6.0);
-
+            egui::Frame::default().inner_margin(8.0).show(ui, |ui| {
                 let full = ui.available_rect_before_wrap();
                 ui.allocate_rect(full, Sense::hover());
-                let status_h = 22.0;
-                let meter_w = 74.0;
-                let main = Rect::from_min_max(full.min, Pos2::new(full.right() - meter_w - 8.0, full.bottom() - status_h - 4.0));
-                let meter_rect = Rect::from_min_max(Pos2::new(main.right() + 8.0, main.top()), Pos2::new(full.right(), main.bottom()));
-                let status_rect = Rect::from_min_max(Pos2::new(full.left(), main.bottom() + 4.0), full.max);
+                let gap = 5.0;
+                let mut y = full.top();
+                let mut next = |h: f32| {
+                    let r = Rect::from_min_size(Pos2::new(full.left(), y), Vec2::new(full.width(), h));
+                    y += h + gap;
+                    r
+                };
+                let menu_row = next(26.0);
+                let transport_row = next(46.0);
+                let edit_row = next(30.0);
+                let tools_row = next(30.0);
+                let status_h = 20.0;
+                let overview_h = 30.0;
+                let meter_w = 76.0;
+                let bottom = full.bottom();
+                let status_rect = Rect::from_min_max(Pos2::new(full.left(), bottom - status_h), Pos2::new(full.right(), bottom));
+                let overview_rect =
+                    Rect::from_min_max(Pos2::new(full.left(), status_rect.top() - gap - overview_h), Pos2::new(full.right() - meter_w - 6.0, status_rect.top() - gap));
+                let main = Rect::from_min_max(Pos2::new(full.left(), y), Pos2::new(full.right() - meter_w - 6.0, overview_rect.top() - gap));
+                let meter_rect = Rect::from_min_max(Pos2::new(main.right() + 6.0, main.top()), Pos2::new(full.right(), status_rect.top() - gap));
 
+                self.menu_row(ui, menu_row, &mut cmds);
+                self.transport_row(ui, transport_row, &mut cmds);
+                self.edit_row(ui, edit_row, &mut cmds);
+                self.tools_row(ui, tools_row, &mut cmds);
                 self.main_view(ui, main, &mut cmds);
+                self.overview(ui, overview_rect);
                 self.meter_view(ui, meter_rect);
                 self.status_bar(ui, status_rect);
             });
@@ -738,25 +900,6 @@ impl NiceEguiApp for WaveEditor {
         for cmd in cmds {
             self.run(cmd, &ctx);
         }
-    }
-}
-
-fn set<P: Param>(setter: &ParamSetter, param: &P, value: P::Plain) {
-    setter.begin_set_parameter(param);
-    setter.set_parameter(param, value);
-    setter.end_set_parameter(param);
-}
-
-fn quick(ui: &mut egui::Ui, cmds: &mut Vec<Cmd>, text: &str, cmd: Cmd, hover: &str) {
-    if ui.add(egui::Button::new(text)).on_hover_text(hover).clicked() {
-        cmds.push(cmd);
-    }
-}
-
-fn item(ui: &mut egui::Ui, cmds: &mut Vec<Cmd>, text: &str, cmd: Cmd) {
-    if ui.button(text).clicked() {
-        cmds.push(cmd);
-        ui.close();
     }
 }
 
@@ -771,19 +914,11 @@ impl WaveEditor {
         }
     }
 
-    fn top_bar(&mut self, ui: &mut egui::Ui, cmds: &mut Vec<Cmd>) {
-        let Some(gui) = self.gui.as_ref() else {
-            return;
-        };
-        let setter = &gui.param_setter();
-        let params = &*self.params;
-        let shared = &*self.shared;
-        let armed = shared.armed.load(Ordering::Relaxed);
-        let playing = shared.playing.load(Ordering::Relaxed);
-
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("OPEN WAVE EDITOR").size(17.0).strong().color(Color32::from_gray(225)));
-            ui.add_space(10.0);
+    /// Title, the four menus, and the view and zoom controls on the right.
+    fn menu_row(&mut self, ui: &mut egui::Ui, rect: Rect, cmds: &mut Vec<Cmd>) {
+        row(ui, rect, |ui| {
+            ui.label(RichText::new("OPEN WAVE EDITOR").size(13.0).strong().color(Color32::from_gray(200)));
+            ui.add_space(8.0);
             ui.menu_button("File", |ui| {
                 item(ui, cmds, "New", Cmd::New);
                 item(ui, cmds, "Load sample…", Cmd::Load);
@@ -835,86 +970,222 @@ impl WaveEditor {
                 item(ui, cmds, "Select region at the play head", Cmd::SelectRegionAtHead);
                 item(ui, cmds, "Clear all markers", Cmd::ClearMarkers);
             });
-            ui.add_space(10.0);
 
-            let rec = egui::Button::new(RichText::new(if armed { "STOP REC" } else { "REC" }).color(if armed { HOT } else { TEXT }))
-                .selected(armed);
-            if ui.add_sized([64.0, 24.0], rec).on_hover_text("Arm recording: the input is captured as set under Start").clicked() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
+                card_frame().show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
+                    for (text, mode, hover) in [
+                        ("Dual", ViewMode::Dual, "Waveform above, spectrogram below"),
+                        ("Spectrum", ViewMode::Spectrum, "Spectrogram only"),
+                        ("Wave", ViewMode::Wave, "Waveform only"),
+                    ] {
+                        if chip_ui(ui, text, self.mode == mode, WAVE).on_hover_text(hover).clicked() {
+                            self.mode = mode;
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                card_frame().show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
+                    quick(ui, cmds, "+", Cmd::ZoomIn, "Zoom in (Page Up, or the mouse wheel)");
+                    quick(ui, cmds, "-", Cmd::ZoomOut, "Zoom out (Page Down, or the mouse wheel)");
+                    quick(ui, cmds, "Selection", Cmd::ZoomSelection, "Zoom to the selection (End)");
+                    quick(ui, cmds, "Fit", Cmd::ZoomFull, "Show the whole sample (Home)");
+                });
+            });
+        });
+    }
+
+    /// Record, play, stop, loop with drawn icons; the time readout; Start, Monitor, Append, Follow.
+    fn transport_row(&mut self, ui: &mut egui::Ui, rect: Rect, cmds: &mut Vec<Cmd>) {
+        let Some(gui) = self.gui.as_ref() else {
+            return;
+        };
+        let setter = &gui.param_setter();
+        let params = &*self.params;
+        let shared = &*self.shared;
+        let armed = shared.armed.load(Ordering::Relaxed);
+        let playing = shared.playing.load(Ordering::Relaxed);
+        let looping = params.looping.value();
+        let (len, rate) = {
+            let p = shared.lock();
+            (p.sample.len(), p.sample.rate)
+        };
+        let shown = if armed { len } else { shared.play_pos.load(Ordering::Relaxed) };
+
+        ui.painter().rect_filled(rect, 10.0, PANEL.gamma_multiply(0.7));
+        row(ui, rect.shrink2(Vec2::new(8.0, 0.0)), |ui| {
+            let size = Vec2::new(38.0, 34.0);
+            let rec_colour = if armed { HOT } else { Color32::from_rgb(200, 70, 62) };
+            if icon_button(ui, size, armed.then_some(HOT), "Arm recording: the input is captured as set under Start", |p, c, _| {
+                p.circle_filled(c, 7.0, rec_colour);
+            })
+            .clicked()
+            {
                 cmds.push(Cmd::Record);
             }
-            let play = egui::Button::new(if playing { "II" } else { "▶" }).selected(playing);
-            if ui.add_sized([40.0, 24.0], play).on_hover_text("Play or pause (Space)").clicked() {
+            if icon_button(ui, size, playing.then_some(LEVEL), "Play or pause (Space)", |p, c, col| {
+                if playing {
+                    p.rect_filled(Rect::from_center_size(c + Vec2::new(-3.8, 0.0), Vec2::new(4.0, 13.0)), 1.0, col);
+                    p.rect_filled(Rect::from_center_size(c + Vec2::new(3.8, 0.0), Vec2::new(4.0, 13.0)), 1.0, col);
+                } else {
+                    p.add(Path::convex_polygon(
+                        vec![c + Vec2::new(-5.0, -7.0), c + Vec2::new(-5.0, 7.0), c + Vec2::new(7.0, 0.0)],
+                        col,
+                        Stroke::NONE,
+                    ));
+                }
+            })
+            .clicked()
+            {
                 cmds.push(Cmd::PlayStop);
             }
-            if ui.add_sized([40.0, 24.0], egui::Button::new("■")).on_hover_text("Stop and return to the start").clicked() {
+            if icon_button(ui, size, None, "Stop and return to the start", |p, c, col| {
+                p.rect_filled(Rect::from_center_size(c, Vec2::splat(12.0)), 2.0, col);
+            })
+            .clicked()
+            {
                 cmds.push(Cmd::Stop);
             }
-            let looping = params.looping.value();
-            if ui.add_sized([54.0, 24.0], egui::Button::selectable(looping, "LOOP")).on_hover_text("Loop the selection, or everything").clicked() {
+            if icon_button(ui, size, looping.then_some(ACCENT), "Loop the selection, or everything", |p, c, col| {
+                let body = Rect::from_center_size(c + Vec2::new(0.0, 1.0), Vec2::new(16.0, 10.0));
+                p.rect_stroke(body, 4.0, Stroke::new(1.8, col), egui::StrokeKind::Middle);
+                // A gap in the top edge, closed by an arrow head.
+                p.rect_filled(Rect::from_center_size(Pos2::new(c.x + 2.0, body.top()), Vec2::new(6.0, 4.0)), 0.0, p_fill(looping));
+                p.add(Path::convex_polygon(
+                    vec![Pos2::new(c.x + 6.0, body.top() - 3.5), Pos2::new(c.x + 6.0, body.top() + 3.5), Pos2::new(c.x + 11.0, body.top())],
+                    col,
+                    Stroke::NONE,
+                ));
+            })
+            .clicked()
+            {
                 set(setter, &params.looping, !looping);
             }
-            ui.add_space(6.0);
+            ui.add_space(8.0);
 
-            ui.label(RichText::new("START").color(LABEL));
+            // Time readout.
+            let (box_rect, _) = ui.allocate_exact_size(Vec2::new(150.0, 36.0), Sense::hover());
+            ui.painter().rect_filled(box_rect, 7.0, GRAPH);
+            ui.painter().rect_stroke(box_rect, 7.0, Stroke::new(1.0, GRID), egui::StrokeKind::Inside);
+            ui.painter().text(
+                box_rect.center() + Vec2::new(0.0, 2.0),
+                Align2::CENTER_CENTER,
+                fmt_time(shown, rate),
+                FontId::monospace(22.0),
+                if armed { HOT } else { Color32::from_rgb(235, 238, 242) },
+            );
+            ui.painter().text(
+                box_rect.left_top() + Vec2::new(7.0, 3.0),
+                Align2::LEFT_TOP,
+                if armed { "REC" } else { "POS" },
+                FontId::proportional(8.5),
+                LABEL,
+            );
+            ui.add_space(10.0);
+
+            caption(ui, "START");
             let current = params.start.value();
-            egui::ComboBox::from_id_salt("start").width(90.0).selected_text(start_name(current)).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("start").width(84.0).selected_text(start_name(current)).show_ui(ui, |ui| {
                 for v in [StartParam::Now, StartParam::OnInput, StartParam::OnPlay] {
                     if ui.selectable_label(current == v, start_name(v)).clicked() && current != v {
                         set(setter, &params.start, v);
                     }
                 }
             });
+            ui.add_space(4.0);
             for (text, value, param, hover) in [
-                ("MONITOR", params.monitor.value(), &params.monitor, "Hear the input while it passes through"),
-                ("APPEND", params.append.value(), &params.append, "Add a new recording to the end of the sample"),
-                ("FOLLOW", params.follow.value(), &params.follow, "The host's transport plays and stops the sample"),
+                ("Monitor", params.monitor.value(), &params.monitor, "Hear the input while it passes through"),
+                ("Append", params.append.value(), &params.append, "Add a new recording to the end of the sample"),
+                ("Follow", params.follow.value(), &params.follow, "The host's transport plays and stops the sample"),
             ] {
-                if ui.add(egui::Button::selectable(value, text)).on_hover_text(hover).clicked() {
+                if chip_ui(ui, text, value, LEVEL).on_hover_text(hover).clicked() {
                     set(setter, param, !value);
                 }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(3.0, 0.0);
+                let mut natural = self.natural;
+                if chip_ui(ui, "Natural", natural, MARKER).on_hover_text("Spectrum rows are spaced like pitch, not evenly").clicked() {
+                    natural = !natural;
+                }
+                self.natural = natural;
+                let mut snap_regions = self.snap_regions;
+                if chip_ui(ui, "Markers", snap_regions, MARKER).on_hover_text("Snap clicks and selections to markers").clicked() {
+                    snap_regions = !snap_regions;
+                }
+                self.snap_regions = snap_regions;
+                let mut snap_zero = self.snap_zero;
+                if chip_ui(ui, "Zero", snap_zero, MARKER).on_hover_text("Snap clicks and selections to a zero crossing").clicked() {
+                    snap_zero = !snap_zero;
+                }
+                self.snap_zero = snap_zero;
+            });
+        });
+    }
+
+    /// Edit, process and marker buttons in grouped cards.
+    fn edit_row(&mut self, ui: &mut egui::Ui, rect: Rect, cmds: &mut Vec<Cmd>) {
+        row(ui, rect, |ui| {
+            for group in 0..3 {
+                card_frame().show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(1.0, 0.0);
+                    match group {
+                        0 => {
+                            quick(ui, cmds, "Undo", Cmd::Undo, "Undo the last edit (Ctrl+Z)");
+                            quick(ui, cmds, "Cut", Cmd::Cut, "Ctrl+X");
+                            quick(ui, cmds, "Copy", Cmd::Copy, "Ctrl+C");
+                            quick(ui, cmds, "Paste", Cmd::PasteInsert, "Insert the clipboard at the selection or play head (Ctrl+V)");
+                            quick(ui, cmds, "Delete", Cmd::Delete, "Remove the selection and close the gap (Del)");
+                            quick(ui, cmds, "Trim", Cmd::Trim, "Keep only the selection");
+                        }
+                        1 => {
+                            quick(ui, cmds, "Normalize", Cmd::Normalize, "Raise the peak to full scale");
+                            quick(ui, cmds, "Fade in", Cmd::FadeIn, "Fade the selection in");
+                            quick(ui, cmds, "Fade out", Cmd::FadeOut, "Fade the selection out");
+                            quick(ui, cmds, "Reverse", Cmd::Reverse, "Play the selection backwards");
+                        }
+                        _ => {
+                            quick(ui, cmds, "+ Marker", Cmd::AddMarker, "Add a marker at the selection start or play head (M)");
+                            quick(ui, cmds, "Slice", Cmd::AutoSlice, "Add a marker at every hit");
+                        }
+                    }
+                });
             }
         });
     }
 
-    fn tools_bar(&mut self, ui: &mut egui::Ui, cmds: &mut Vec<Cmd>) {
-        ui.horizontal_wrapped(|ui| {
-            quick(ui, cmds, "Undo", Cmd::Undo, "Undo the last edit (Ctrl+Z)");
-            quick(ui, cmds, "Cut", Cmd::Cut, "Ctrl+X");
-            quick(ui, cmds, "Copy", Cmd::Copy, "Ctrl+C");
-            quick(ui, cmds, "Paste", Cmd::PasteInsert, "Insert the clipboard at the selection or play head (Ctrl+V)");
-            quick(ui, cmds, "Delete", Cmd::Delete, "Remove the selection and close the gap (Del)");
-            quick(ui, cmds, "Trim", Cmd::Trim, "Keep only the selection");
-            quick(ui, cmds, "Normalize", Cmd::Normalize, "Raise the peak to full scale");
-            quick(ui, cmds, "Fade in", Cmd::FadeIn, "Fade the selection in");
-            quick(ui, cmds, "Fade out", Cmd::FadeOut, "Fade the selection out");
-            quick(ui, cmds, "Reverse", Cmd::Reverse, "Play the selection backwards");
-            quick(ui, cmds, "+ Marker", Cmd::AddMarker, "Add a marker at the selection start or play head (M)");
-            quick(ui, cmds, "Slice", Cmd::AutoSlice, "Add a marker at every hit");
-            ui.separator();
-            ui.add(egui::DragValue::new(&mut self.gain_db).range(-48.0..=48.0).speed(0.1).suffix(" dB"));
-            quick(ui, cmds, "Gain", Cmd::Gain, "Change the level of the selection");
-            ui.add(egui::DragValue::new(&mut self.speed_semitones).range(-48.0..=48.0).speed(0.1).suffix(" st"));
-            quick(ui, cmds, "Speed", Cmd::Speed, "Resample: speed and pitch change together");
-            ui.add(egui::DragValue::new(&mut self.silence_ms).range(1.0..=60_000.0).speed(5.0).suffix(" ms"));
-            quick(ui, cmds, "Silence", Cmd::InsertSilence, "Insert silence at the selection start or play head");
-            ui.add(egui::DragValue::new(&mut self.noise_db).range(-90.0..=-6.0).speed(0.2).suffix(" dB"));
-            quick(ui, cmds, "Gate", Cmd::Gate, "Silence everything below this level");
-            quick(ui, cmds, "Trim ends", Cmd::TrimNoise, "Cut the quiet ends below this level");
-            ui.add(egui::DragValue::new(&mut self.slice_sensitivity).range(0.0..=1.0).speed(0.01).fixed_decimals(2).prefix("slice "));
-        });
-        ui.horizontal(|ui| {
-            for (text, mode) in [("WAVE", ViewMode::Wave), ("SPECTRUM", ViewMode::Spectrum), ("DUAL", ViewMode::Dual)] {
-                if ui.add(egui::Button::selectable(self.mode == mode, text)).clicked() {
-                    self.mode = mode;
-                }
-            }
-            ui.checkbox(&mut self.natural, "Natural scale").on_hover_text("Spectrum rows are spaced like pitch, not evenly");
-            ui.checkbox(&mut self.snap_zero, "Snap to zero crossing");
-            ui.checkbox(&mut self.snap_regions, "Snap to markers");
-            quick(ui, cmds, "Zoom full", Cmd::ZoomFull, "Home");
-            quick(ui, cmds, "Zoom selection", Cmd::ZoomSelection, "End");
-            quick(ui, cmds, "+", Cmd::ZoomIn, "Zoom in (Page Up, or the mouse wheel)");
-            quick(ui, cmds, "−", Cmd::ZoomOut, "Zoom out (Page Down, or the mouse wheel)");
+    /// The values the process buttons use, each with its button.
+    fn tools_row(&mut self, ui: &mut egui::Ui, rect: Rect, cmds: &mut Vec<Cmd>) {
+        row(ui, rect, |ui| {
+            let tool = |ui: &mut egui::Ui, title: &str, add: &mut dyn FnMut(&mut egui::Ui)| {
+                card_frame().show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
+                    caption(ui, title);
+                    add(ui);
+                });
+            };
+            tool(ui, "GAIN", &mut |ui| {
+                ui.add(egui::DragValue::new(&mut self.gain_db).range(-48.0..=48.0).speed(0.1).suffix(" dB"));
+                quick(ui, cmds, "Apply", Cmd::Gain, "Change the level of the selection");
+            });
+            tool(ui, "SPEED", &mut |ui| {
+                ui.add(egui::DragValue::new(&mut self.speed_semitones).range(-48.0..=48.0).speed(0.1).suffix(" st"));
+                quick(ui, cmds, "Apply", Cmd::Speed, "Resample: speed and pitch change together");
+            });
+            tool(ui, "SILENCE", &mut |ui| {
+                ui.add(egui::DragValue::new(&mut self.silence_ms).range(1.0..=60_000.0).speed(5.0).suffix(" ms"));
+                quick(ui, cmds, "Insert", Cmd::InsertSilence, "Insert silence at the selection start or play head");
+            });
+            tool(ui, "NOISE", &mut |ui| {
+                ui.add(egui::DragValue::new(&mut self.noise_db).range(-90.0..=-6.0).speed(0.2).suffix(" dB"));
+                quick(ui, cmds, "Gate", Cmd::Gate, "Silence everything below this level");
+                quick(ui, cmds, "Trim ends", Cmd::TrimNoise, "Cut the quiet ends below this level");
+            });
+            tool(ui, "SLICE", &mut |ui| {
+                ui.add(egui::DragValue::new(&mut self.slice_sensitivity).range(0.0..=1.0).speed(0.01).fixed_decimals(2).prefix("sens "));
+            });
         });
     }
 
@@ -935,12 +1206,12 @@ impl WaveEditor {
 
     fn main_view(&mut self, ui: &mut egui::Ui, rect: Rect, cmds: &mut Vec<Cmd>) {
         let shared = self.shared.clone();
-        let (len, rate) = {
+        let (len, rate, markers) = {
             let p = shared.lock();
-            (p.sample.len(), p.sample.rate)
+            (p.sample.len(), p.sample.rate, p.markers.iter().map(|m| (m.pos, m.name.clone())).collect::<Vec<_>>())
         };
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 6.0, GRAPH);
+        painter.rect_filled(rect, 8.0, GRAPH);
 
         let (wave_rect, spec_rect) = match self.mode {
             ViewMode::Wave => (Some(rect), None),
@@ -954,77 +1225,126 @@ impl WaveEditor {
             }
         };
 
-        let ruler_h = 18.0;
-        let plot = Rect::from_min_max(Pos2::new(rect.left() + 4.0, rect.top() + ruler_h), Pos2::new(rect.right() - 4.0, rect.bottom() - 2.0));
+        let ruler_h = 20.0;
+        let plot = Rect::from_min_max(Pos2::new(rect.left() + GUTTER, rect.top() + ruler_h), Pos2::new(rect.right() - 6.0, rect.bottom() - 2.0));
         let (start, vlen) = self.view_of(len);
         let frames_per_px = vlen / plot.width().max(1.0) as f64;
         let x_of = |f: f64| plot.left() + ((f - start) / vlen) as f32 * plot.width();
         let frame_of = |x: f32| (start + ((x - plot.left()) / plot.width().max(1.0)) as f64 * vlen).clamp(0.0, len as f64) as usize;
 
-        // The interaction covers the whole view area.
         let response = ui.allocate_rect(rect, Sense::click_and_drag());
         let hover = response.hover_pos();
-
-        if len == 0 {
-            painter.text(rect.center(), Align2::CENTER_CENTER, "No audio: press REC, or load a WAV file", FontId::proportional(15.0), LABEL);
-        }
 
         if let Some(r) = wave_rect {
             let r = Rect::from_min_max(Pos2::new(plot.left(), r.top() + ruler_h), Pos2::new(plot.right(), r.bottom() - 2.0));
             self.draw_wave(&painter, r, start, vlen, len);
         }
         if let Some(r) = spec_rect {
-            let top = if wave_rect.is_some() { r.top() + 2.0 } else { rect.top() + ruler_h };
+            let top = if wave_rect.is_some() { r.top() + 3.0 } else { rect.top() + ruler_h };
             let r = Rect::from_min_max(Pos2::new(plot.left(), top), Pos2::new(plot.right(), r.bottom() - 2.0));
             self.draw_spectrum(ui, &painter, r, start, vlen, len);
         }
+        if len == 0 {
+            let c = plot.center();
+            painter.circle_filled(c - Vec2::new(0.0, 22.0), 9.0, HOT.gamma_multiply(0.55));
+            painter.text(c + Vec2::new(0.0, 6.0), Align2::CENTER_CENTER, "No audio yet", FontId::proportional(17.0), Color32::from_gray(190));
+            painter.text(c + Vec2::new(0.0, 28.0), Align2::CENTER_CENTER, "Press record, or load a WAV file from File", FontId::proportional(12.5), LABEL);
+        }
 
-        // The ruler.
         self.draw_ruler(&painter, Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.top() + ruler_h)), plot, start, vlen, rate);
 
-        // Selection, markers, play head across both views.
         let overlay = Rect::from_min_max(Pos2::new(plot.left(), rect.top() + ruler_h), Pos2::new(plot.right(), rect.bottom() - 2.0));
+        let near = |x: f32, f: usize| (x_of(f as f64) - x).abs() <= 6.0;
+
+        // Selection with handles.
         if let Some(sel) = shared.selection() {
             let sel_rect = Rect::from_min_max(
                 Pos2::new(x_of(sel.start as f64).clamp(plot.left(), plot.right()), overlay.top()),
                 Pos2::new(x_of(sel.end as f64).clamp(plot.left(), plot.right()), overlay.bottom()),
             );
-            painter.rect_filled(sel_rect, 0.0, ACCENT.gamma_multiply(0.22));
+            painter.rect_filled(sel_rect, 0.0, ACCENT.gamma_multiply(0.16));
             for f in [sel.start, sel.end] {
                 let x = x_of(f as f64);
-                if x >= plot.left() && x <= plot.right() {
-                    painter.line_segment([Pos2::new(x, overlay.top()), Pos2::new(x, overlay.bottom())], Stroke::new(1.0, ACCENT));
+                if x >= plot.left() - 0.5 && x <= plot.right() + 0.5 {
+                    let hot = hover.is_some_and(|h| near(h.x, f) && overlay.contains(h));
+                    painter.line_segment([Pos2::new(x, overlay.top()), Pos2::new(x, overlay.bottom())], Stroke::new(if hot { 2.0 } else { 1.0 }, ACCENT));
+                    let grip = Rect::from_center_size(Pos2::new(x, overlay.center().y), Vec2::new(if hot { 7.0 } else { 5.0 }, 22.0));
+                    painter.rect_filled(grip, 3.0, if hot { Color32::from_rgb(255, 190, 150) } else { ACCENT });
+                    painter.line_segment(
+                        [Pos2::new(x, grip.top() + 6.0), Pos2::new(x, grip.bottom() - 6.0)],
+                        Stroke::new(1.0, Color32::from_rgb(90, 45, 25)),
+                    );
                 }
             }
-        }
-        {
-            let p = shared.lock();
-            for m in &p.markers {
-                let x = x_of(m.pos as f64);
-                if x >= plot.left() && x <= plot.right() {
-                    painter.line_segment([Pos2::new(x, overlay.top()), Pos2::new(x, overlay.bottom())], Stroke::new(1.0, MARKER));
-                    painter.text(Pos2::new(x + 3.0, overlay.top() + 2.0), Align2::LEFT_TOP, &m.name, FontId::proportional(11.0), MARKER);
-                }
+            if sel_rect.width() > 70.0 {
+                painter.text(
+                    Pos2::new(sel_rect.center().x, overlay.bottom() - 4.0),
+                    Align2::CENTER_BOTTOM,
+                    fmt_time(sel.len(), rate),
+                    FontId::monospace(10.5),
+                    ACCENT,
+                );
             }
         }
+
+        // Marker flags.
+        for (pos, name) in &markers {
+            let x = x_of(*pos as f64);
+            if x >= plot.left() && x <= plot.right() {
+                painter.line_segment([Pos2::new(x, overlay.top()), Pos2::new(x, overlay.bottom())], Stroke::new(1.0, MARKER.gamma_multiply(0.75)));
+                let galley = painter.layout_no_wrap(name.clone(), FontId::proportional(10.5), Color32::from_rgb(10, 20, 32));
+                let flag = Rect::from_min_size(Pos2::new(x, overlay.top()), Vec2::new(galley.size().x + 9.0, 14.0));
+                painter.add(Path::convex_polygon(
+                    vec![flag.left_top(), flag.right_top(), Pos2::new(flag.right() + 4.0, flag.center().y), flag.right_bottom(), flag.left_bottom()],
+                    MARKER,
+                    Stroke::NONE,
+                ));
+                painter.galley(Pos2::new(x + 4.0, flag.center().y - galley.size().y * 0.5), galley, MARKER);
+            }
+        }
+
+        // Play head with a small cap.
         let head = shared.play_pos.load(Ordering::Relaxed) as f64;
         let hx = x_of(head);
         if hx >= plot.left() && hx <= plot.right() {
             let playing = shared.playing.load(Ordering::Relaxed);
-            painter.line_segment(
-                [Pos2::new(hx, overlay.top()), Pos2::new(hx, overlay.bottom())],
-                Stroke::new(if playing { 1.5 } else { 1.0 }, if playing { Color32::WHITE } else { Color32::from_gray(150) }),
-            );
+            let colour = if playing { Color32::WHITE } else { Color32::from_gray(165) };
+            painter.line_segment([Pos2::new(hx, overlay.top()), Pos2::new(hx, overlay.bottom())], Stroke::new(if playing { 1.5 } else { 1.0 }, colour));
+            painter.add(Path::convex_polygon(
+                vec![Pos2::new(hx - 5.0, rect.top() + 11.0), Pos2::new(hx + 5.0, rect.top() + 11.0), Pos2::new(hx, rect.top() + ruler_h)],
+                colour,
+                Stroke::NONE,
+            ));
         }
         if shared.armed.load(Ordering::Relaxed) {
             let waiting = !shared.capturing.load(Ordering::Relaxed);
-            painter.text(
-                Pos2::new(rect.right() - 10.0, rect.top() + ruler_h + 6.0),
-                Align2::RIGHT_TOP,
-                if waiting { "WAITING FOR INPUT" } else { "RECORDING" },
-                FontId::proportional(13.0),
-                HOT,
+            let label = if waiting { "WAITING FOR INPUT" } else { "RECORDING" };
+            let galley = painter.layout_no_wrap(label.to_owned(), FontId::proportional(11.5), Color32::WHITE);
+            let pill = Rect::from_min_size(
+                Pos2::new(plot.right() - galley.size().x - 34.0, plot.top() + 8.0),
+                Vec2::new(galley.size().x + 26.0, 20.0),
             );
+            painter.rect_filled(pill, 10.0, HOT.gamma_multiply(if waiting { 0.45 } else { 0.8 }));
+            painter.circle_filled(Pos2::new(pill.left() + 10.0, pill.center().y), 4.0, Color32::WHITE);
+            painter.galley(Pos2::new(pill.left() + 19.0, pill.center().y - galley.size().y * 0.5), galley, Color32::WHITE);
+        }
+
+        // Hover: a cursor line with the time and frame under it.
+        if let Some(pos) = hover.filter(|p| plot.contains(*p)) {
+            if shared.selection().is_some_and(|s| near(pos.x, s.start) || near(pos.x, s.end)) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+            if len > 0 && self.drag.is_none() {
+                painter.line_segment([Pos2::new(pos.x, overlay.top()), Pos2::new(pos.x, overlay.bottom())], Stroke::new(1.0, Color32::from_white_alpha(70)));
+                let f = frame_of(pos.x);
+                let text = format!("{}  f {f}", fmt_time(f, rate));
+                let galley = painter.layout_no_wrap(text, FontId::monospace(10.5), TEXT);
+                let w = galley.size().x + 12.0;
+                let x = if pos.x + 10.0 + w > plot.right() { pos.x - 10.0 - w } else { pos.x + 10.0 };
+                let tag = Rect::from_min_size(Pos2::new(x, overlay.top() + 20.0), Vec2::new(w, 18.0));
+                painter.rect_filled(tag, 5.0, Color32::from_rgba_unmultiplied(8, 10, 14, 220));
+                painter.galley(Pos2::new(tag.left() + 6.0, tag.center().y - galley.size().y * 0.5), galley, TEXT);
+            }
         }
 
         // Wheel: zoom around the pointer; with Shift, scroll.
@@ -1046,7 +1366,6 @@ impl WaveEditor {
         }
 
         // Clicking and dragging.
-        let near = |x: f32, f: usize| (x_of(f as f64) - x).abs() <= 6.0;
         if response.drag_started() {
             if let Some(pos) = response.interact_pointer_pos().filter(|p| plot.contains(*p)) {
                 let edge = shared.selection().and_then(|s| {
@@ -1144,34 +1463,70 @@ impl WaveEditor {
             self.wave.key = key;
         }
         let lanes = &self.wave.lanes;
-        if len == 0 || lanes.is_empty() {
-            return;
-        }
-        let n = lanes.len();
+        let n = lanes.len().max(1);
         let lane_h = rect.height() / n as f32;
-        for (ch, lane) in lanes.iter().enumerate() {
+        let names: &[&str] = if lanes.len() == 1 { &["M"] } else { &["L", "R"] };
+        for ch in 0..n {
             let top = rect.top() + ch as f32 * lane_h;
             let mid = top + lane_h * 0.5;
-            let half = lane_h * 0.5 - 2.0;
-            painter.line_segment([Pos2::new(rect.left(), mid), Pos2::new(rect.right(), mid)], Stroke::new(1.0, GRID));
+            let half = lane_h * 0.5 - 3.0;
+            // dB grid: lines both sides of the centre, labels in the gutter.
+            let mut last_label = f32::MAX;
+            for db in [0.0f32, -6.0, -12.0, -24.0] {
+                let dy = db_amp(db) * half;
+                for side in [-1.0f32, 1.0] {
+                    let y = mid + side * dy;
+                    painter.line_segment(
+                        [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+                        Stroke::new(1.0, if db == 0.0 { GRID.gamma_multiply(0.9) } else { GRID.gamma_multiply(0.45) }),
+                    );
+                }
+                let y = mid - dy;
+                if last_label - y >= 11.0 || last_label == f32::MAX {
+                    painter.text(Pos2::new(rect.left() - 5.0, y), Align2::RIGHT_CENTER, format!("{db:.0}"), FontId::proportional(9.5), LABEL);
+                    last_label = y;
+                }
+            }
+            painter.line_segment([Pos2::new(rect.left(), mid), Pos2::new(rect.right(), mid)], Stroke::new(1.0, Color32::from_rgb(70, 84, 102)));
+            painter.text(Pos2::new(rect.left() - 5.0, mid), Align2::RIGHT_CENTER, "-inf", FontId::proportional(9.0), LABEL.gamma_multiply(0.7));
+            if n > 1 || len == 0 {
+                painter.text(Pos2::new(rect.left() - 28.0, top + 10.0), Align2::CENTER_CENTER, names.get(ch).copied().unwrap_or("M"), FontId::proportional(12.0), TEXT);
+            } else {
+                painter.text(Pos2::new(rect.left() - 28.0, top + 10.0), Align2::CENTER_CENTER, names[0], FontId::proportional(12.0), TEXT);
+            }
+            if ch + 1 < n {
+                painter.line_segment([Pos2::new(rect.left() - GUTTER, top + lane_h), Pos2::new(rect.right(), top + lane_h)], Stroke::new(1.0, GRID));
+            }
+            let Some(lane) = lanes.get(ch).filter(|_| len > 0) else {
+                continue;
+            };
             let per_col = vlen / cols as f64;
             if per_col < 1.0 {
                 let points: Vec<Pos2> =
                     lane.iter().enumerate().map(|(x, &(v, _))| Pos2::new(rect.left() + x as f32, mid - v.clamp(-1.0, 1.0) * half)).collect();
-                painter.add(Path::line(points, Stroke::new(1.3, WAVE)));
+                painter.add(Path::line(points, Stroke::new(1.5, WAVE)));
             } else {
+                // A filled envelope, brightest at its tips and darker towards the centre line.
+                let deep = lerp_colour(Color32::from_rgb(10, 13, 18), WAVE, 0.38);
+                let mut mesh = egui::Mesh::default();
                 for (x, &(lo, hi)) in lane.iter().enumerate() {
-                    let px = rect.left() + x as f32 + 0.5;
+                    let x0 = rect.left() + x as f32;
                     let (y_hi, y_lo) = (mid - hi.clamp(-1.0, 1.0) * half, mid - lo.clamp(-1.0, 1.0) * half);
-                    let clipped = hi > 1.0 || lo < -1.0;
-                    painter.line_segment(
-                        [Pos2::new(px, y_hi), Pos2::new(px, y_lo.max(y_hi + 1.0))],
-                        Stroke::new(1.0, if clipped { HOT } else { WAVE }),
-                    );
+                    let y_lo = y_lo.max(y_hi + 1.0);
+                    let tip = if hi > 1.0 || lo < -1.0 { HOT } else { WAVE };
+                    let c_mid = mid.clamp(y_hi, y_lo);
+                    let base = mesh.vertices.len() as u32;
+                    for (y, c) in [(y_hi, tip), (c_mid, deep), (y_lo, tip)] {
+                        mesh.colored_vertex(Pos2::new(x0, y), c);
+                        mesh.colored_vertex(Pos2::new(x0 + 1.0, y), c);
+                    }
+                    for k in 0..2u32 {
+                        let a = base + k * 2;
+                        mesh.add_triangle(a, a + 1, a + 2);
+                        mesh.add_triangle(a + 1, a + 2, a + 3);
+                    }
                 }
-            }
-            if ch + 1 < n {
-                painter.line_segment([Pos2::new(rect.left(), top + lane_h), Pos2::new(rect.right(), top + lane_h)], Stroke::new(1.0, GRID));
+                painter.add(Path::mesh(mesh));
             }
         }
     }
@@ -1211,35 +1566,115 @@ impl WaveEditor {
         if let Some(t) = &self.spec.texture {
             painter.image(t.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         }
-        // Frequency labels.
+        // The frequency axis sits in the gutter, with faint guide lines across the picture.
         let rate = shared.lock().sample.rate as f32;
         let (lo_hz, hi_hz) = (30.0f32, (rate * 0.5).max(60.0));
-        for hz in [100.0f32, 1000.0, 10_000.0] {
-            if hz >= hi_hz {
-                continue;
-            }
-            let t = if self.natural { (hz / lo_hz).ln() / (hi_hz / lo_hz).ln() } else { hz / hi_hz };
+        for (t, label) in freq_ticks(self.natural, lo_hz, hi_hz) {
             let y = rect.bottom() - t * rect.height();
-            painter.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.left() + 6.0, y)], Stroke::new(1.0, Color32::from_gray(200)));
-            let label = if hz >= 1000.0 { format!("{} kHz", hz / 1000.0) } else { format!("{hz} Hz") };
-            painter.text(Pos2::new(rect.left() + 9.0, y), Align2::LEFT_CENTER, label, FontId::proportional(10.0), Color32::from_gray(210));
+            painter.line_segment([Pos2::new(rect.left() - 4.0, y), Pos2::new(rect.left(), y)], Stroke::new(1.0, LABEL));
+            painter.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], Stroke::new(1.0, Color32::from_white_alpha(14)));
+            painter.text(Pos2::new(rect.left() - 7.0, y), Align2::RIGHT_CENTER, label, FontId::proportional(9.5), LABEL);
+        }
+        // The colour legend.
+        let h = (rect.height() - 24.0).clamp(0.0, 110.0);
+        if h > 30.0 {
+            let bar = Rect::from_min_size(Pos2::new(rect.right() - 16.0, rect.top() + 12.0), Vec2::new(8.0, h));
+            let mut mesh = egui::Mesh::default();
+            let steps = 16;
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                let y = bar.bottom() - t * bar.height();
+                let c = spectro::colour(t);
+                let c = Color32::from_rgb(c[0], c[1], c[2]);
+                mesh.colored_vertex(Pos2::new(bar.left(), y), c);
+                mesh.colored_vertex(Pos2::new(bar.right(), y), c);
+            }
+            for i in 0..steps as u32 {
+                let a = i * 2;
+                mesh.add_triangle(a, a + 1, a + 2);
+                mesh.add_triangle(a + 1, a + 2, a + 3);
+            }
+            painter.add(Path::mesh(mesh));
+            painter.rect_stroke(bar, 2.0, Stroke::new(1.0, Color32::from_white_alpha(60)), egui::StrokeKind::Outside);
+            painter.text(Pos2::new(bar.left() - 4.0, bar.top()), Align2::RIGHT_TOP, "loud", FontId::proportional(9.0), Color32::from_gray(200));
+            painter.text(Pos2::new(bar.left() - 4.0, bar.bottom()), Align2::RIGHT_BOTTOM, "quiet", FontId::proportional(9.0), Color32::from_gray(200));
         }
     }
 
     fn draw_ruler(&self, painter: &egui::Painter, bar: Rect, plot: Rect, start: f64, vlen: f64, rate: u32) {
-        painter.rect_filled(bar, 6.0, Color32::from_rgb(22, 28, 36));
+        painter.rect_filled(bar, 8.0, Color32::from_rgb(22, 28, 36));
+        painter.rect_filled(Rect::from_min_max(Pos2::new(bar.left(), bar.bottom() - 8.0), bar.max), 0.0, Color32::from_rgb(22, 28, 36));
         let secs_per_px = vlen / rate.max(1) as f64 / plot.width().max(1.0) as f64;
         let steps = [0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 300.0];
-        let step = steps.iter().copied().find(|s| s / secs_per_px >= 80.0).unwrap_or(600.0);
-        let first = (start / rate as f64 / step).ceil() * step;
+        let step = steps.iter().copied().find(|s| s / secs_per_px >= 90.0).unwrap_or(600.0);
+        let x_at = |t: f64| plot.left() + ((t * rate as f64 - start) / vlen) as f32 * plot.width();
         let end = (start + vlen) / rate as f64;
-        let mut t = first;
+        let mut t = (start / rate as f64 / step).floor() * step;
         while t <= end {
-            let x = plot.left() + ((t * rate as f64 - start) / vlen) as f32 * plot.width();
-            painter.line_segment([Pos2::new(x, bar.bottom() - 6.0), Pos2::new(x, bar.bottom())], Stroke::new(1.0, LABEL));
-            let text = if step < 1.0 { format!("{:.3}", t) } else { fmt_time((t * rate as f64) as usize, rate) };
-            painter.text(Pos2::new(x + 3.0, bar.center().y), Align2::LEFT_CENTER, text, FontId::monospace(10.0), LABEL);
+            let x = x_at(t);
+            if x >= plot.left() - 0.5 {
+                painter.line_segment([Pos2::new(x, bar.bottom() - 7.0), Pos2::new(x, bar.bottom())], Stroke::new(1.0, LABEL));
+                painter.text(Pos2::new(x + 4.0, bar.center().y - 2.0), Align2::LEFT_CENTER, fmt_time((t * rate as f64) as usize, rate), FontId::monospace(10.0), LABEL);
+            }
+            for k in 1..5 {
+                let xm = x_at(t + step * k as f64 / 5.0);
+                if xm >= plot.left() && xm <= plot.right() {
+                    painter.line_segment([Pos2::new(xm, bar.bottom() - 3.0), Pos2::new(xm, bar.bottom())], Stroke::new(1.0, GRID));
+                }
+            }
             t += step;
+        }
+    }
+
+    /// The whole sample as a strip, with the visible window on it; click or drag to scroll.
+    fn overview(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let shared = self.shared.clone();
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 7.0, GRAPH);
+        let len = shared.lock().sample.len();
+        let inner = rect.shrink2(Vec2::new(GUTTER - 4.0, 3.0));
+        let cols = inner.width().max(1.0) as usize;
+        let key = (shared.version.load(Ordering::Relaxed), 0, len as u64, cols);
+        if key != self.overview.key || self.overview.lanes.is_empty() {
+            let p = shared.lock();
+            self.overview.lanes = build_lanes(&p.sample, 0.0, len.max(1) as f64, cols);
+            self.overview.key = key;
+        }
+        painter.text(Pos2::new(rect.left() + 8.0, rect.center().y), Align2::LEFT_CENTER, "MAP", FontId::proportional(9.0), LABEL);
+        let mid = inner.center().y;
+        let half = inner.height() * 0.5;
+        painter.line_segment([Pos2::new(inner.left(), mid), Pos2::new(inner.right(), mid)], Stroke::new(1.0, GRID));
+        if len > 0 {
+            let lanes = &self.overview.lanes;
+            for x in 0..cols {
+                let (lo, hi) = lanes.iter().filter_map(|l| l.get(x)).fold((0.0f32, 0.0f32), |a, &(l, h)| (a.0.min(l), a.1.max(h)));
+                let px = inner.left() + x as f32 + 0.5;
+                painter.line_segment(
+                    [Pos2::new(px, mid - hi.clamp(0.0, 1.0) * half), Pos2::new(px, (mid - lo.clamp(-1.0, 0.0) * half).max(mid + 1.0))],
+                    Stroke::new(1.0, WAVE.gamma_multiply(0.55)),
+                );
+            }
+            let x_frac = |f: f32| inner.left() + f * inner.width();
+            if let Some(sel) = shared.selection() {
+                let (a, b) = window_fractions(sel.start as f64, sel.len() as f64, len);
+                painter.rect_filled(Rect::from_min_max(Pos2::new(x_frac(a), inner.top()), Pos2::new(x_frac(b), inner.bottom())), 0.0, ACCENT.gamma_multiply(0.25));
+            }
+            let head = (shared.play_pos.load(Ordering::Relaxed) as f32 / len as f32).clamp(0.0, 1.0);
+            painter.line_segment([Pos2::new(x_frac(head), inner.top()), Pos2::new(x_frac(head), inner.bottom())], Stroke::new(1.0, Color32::from_gray(190)));
+            let (start, vlen) = self.view_of(len);
+            let (a, b) = window_fractions(start, vlen, len);
+            let win = Rect::from_min_max(Pos2::new(x_frac(a), inner.top() - 2.0), Pos2::new(x_frac(b).max(x_frac(a) + 3.0), inner.bottom() + 2.0));
+            let dim = Color32::from_rgba_unmultiplied(0, 0, 0, 120);
+            painter.rect_filled(Rect::from_min_max(Pos2::new(inner.left(), inner.top()), Pos2::new(win.left(), inner.bottom())), 0.0, dim);
+            painter.rect_filled(Rect::from_min_max(Pos2::new(win.right(), inner.top()), Pos2::new(inner.right(), inner.bottom())), 0.0, dim);
+            painter.rect_stroke(win, 3.0, Stroke::new(1.5, Color32::from_rgb(200, 215, 235)), egui::StrokeKind::Inside);
+
+            let r = ui.interact(inner, ui.scope_id().with("overview"), Sense::click_and_drag());
+            if let Some(pos) = r.interact_pointer_pos().filter(|_| (r.dragged() || r.clicked()) && vlen < len as f64) {
+                let centre = ((pos.x - inner.left()) / inner.width()).clamp(0.0, 1.0) as f64 * len as f64;
+                self.view = Some((view_start_for_centre(centre, vlen, len), vlen));
+            }
+            r.on_hover_text("The whole sample: click or drag to move the visible window");
         }
     }
 
@@ -1248,33 +1683,44 @@ impl WaveEditor {
             return;
         };
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 6.0, GRAPH);
+        painter.rect_filled(rect, 8.0, GRAPH);
         let params = &*self.params;
         let setter = gui.param_setter();
-        let plot = Rect::from_min_max(rect.min + Vec2::new(8.0, 22.0), rect.max - Vec2::new(8.0, 10.0));
+        let plot = Rect::from_min_max(rect.min + Vec2::new(8.0, 24.0), rect.max - Vec2::new(8.0, 22.0));
         let y_of = |db: f32| plot.bottom() - ((db.clamp(METER_MIN, METER_MAX) - METER_MIN) / (METER_MAX - METER_MIN)) * plot.height();
-        painter.text(Pos2::new(rect.center().x, rect.top() + 6.0), Align2::CENTER_TOP, "INPUT", FontId::proportional(10.0), LABEL);
+        painter.text(Pos2::new(rect.center().x, rect.top() + 7.0), Align2::CENTER_TOP, "INPUT", FontId::proportional(10.0), LABEL);
         for (i, peak) in self.meters[0].iter().enumerate() {
-            let x = plot.left() + 6.0 + i as f32 * 18.0;
+            let x = plot.left() + 4.0 + i as f32 * 16.0;
             let bar = Rect::from_min_max(Pos2::new(x, plot.top()), Pos2::new(x + 12.0, plot.bottom()));
-            painter.rect_filled(bar, 2.0, Color32::from_rgb(22, 28, 36));
-            let top = y_of(*peak);
-            painter.rect_filled(Rect::from_min_max(Pos2::new(x, top), Pos2::new(x + 12.0, plot.bottom())), 2.0, if *peak > -0.5 { HOT } else { LEVEL });
+            painter.rect_filled(bar, 3.0, Color32::from_rgb(22, 28, 36));
+            // Green, then amber above -12 dB, then red above -3 dB.
+            for (lo, hi, colour) in [(METER_MIN, -12.0f32, LEVEL), (-12.0, -3.0, Color32::from_rgb(225, 190, 70)), (-3.0, METER_MAX, HOT)] {
+                if *peak > lo {
+                    let seg = Rect::from_min_max(Pos2::new(x, y_of(peak.min(hi))), Pos2::new(x + 12.0, y_of(lo)));
+                    painter.rect_filled(seg, 0.0, colour);
+                }
+            }
+            painter.text(Pos2::new(x + 6.0, rect.bottom() - 6.0), Align2::CENTER_BOTTOM, if i == 0 { "L" } else { "R" }, FontId::proportional(10.0), LABEL);
         }
         for db in [0.0, -12.0, -24.0, -48.0] {
             let y = y_of(db);
-            painter.line_segment([Pos2::new(plot.left() + 40.0, y), Pos2::new(plot.right(), y)], Stroke::new(1.0, GRID));
+            painter.line_segment([Pos2::new(plot.left() + 38.0, y), Pos2::new(plot.right(), y)], Stroke::new(1.0, GRID));
             painter.text(Pos2::new(plot.right(), y - 1.0), Align2::RIGHT_BOTTOM, format!("{db:.0}"), FontId::proportional(9.0), LABEL);
         }
         // The On input threshold: drag its line.
         let threshold = params.threshold.value();
         let ty = y_of(threshold);
         let on_input = params.start.value() == StartParam::OnInput;
-        let colour = if on_input { ACCENT } else { Color32::from_gray(90) };
+        let colour = if on_input { ACCENT } else { Color32::from_gray(95) };
         painter.line_segment([Pos2::new(plot.left(), ty), Pos2::new(plot.right(), ty)], Stroke::new(1.5, colour));
-        painter.text(Pos2::new(plot.left(), ty - 2.0), Align2::LEFT_BOTTOM, format!("{threshold:.0} dB"), FontId::proportional(9.0), colour);
+        painter.add(Path::convex_polygon(
+            vec![Pos2::new(plot.left() - 7.0, ty - 4.0), Pos2::new(plot.left() - 7.0, ty + 4.0), Pos2::new(plot.left() - 1.0, ty)],
+            colour,
+            Stroke::NONE,
+        ));
+        painter.text(Pos2::new(plot.left() + 1.0, ty - 2.0), Align2::LEFT_BOTTOM, format!("{threshold:.0} dB"), FontId::proportional(9.0), colour);
         let grab = Rect::from_min_max(Pos2::new(plot.left(), ty - 6.0), Pos2::new(plot.right(), ty + 6.0));
-        let r = ui.interact(Rect::from_min_max(Pos2::new(plot.left(), plot.top()), plot.max).union(grab), ui.scope_id().with("threshold"), Sense::click_and_drag());
+        let r = ui.interact(plot.union(grab), ui.scope_id().with("threshold"), Sense::click_and_drag());
         r.clone().on_hover_text("Drag to set the level On input waits for");
         if let Some(pos) = r.interact_pointer_pos().filter(|_| r.dragged() || r.clicked()) {
             let db = METER_MIN + (plot.bottom() - pos.y) / plot.height() * (METER_MAX - METER_MIN);
@@ -1290,19 +1736,23 @@ impl WaveEditor {
             let p = shared.lock();
             (p.sample.len(), p.sample.rate, p.sample.peak(shared.selection().unwrap_or(0..p.sample.len())), p.sample.channels.len())
         };
-        let head = fmt_time(shared.play_pos.load(Ordering::Relaxed), rate);
-        let sel = shared.selection().map_or("no selection".to_owned(), |r| {
-            format!("sel {} – {} ({})", fmt_time(r.start, rate), fmt_time(r.end, rate), fmt_time(r.len(), rate))
-        });
-        let info = format!(
-            "{head}   |   {sel}   |   length {}   |   {} Hz {}   |   peak {:.1} dB",
-            fmt_time(len, rate),
-            rate,
-            if channels == 1 { "mono" } else { "stereo" },
-            gain_to_db(peak)
-        );
-        painter.text(rect.left_center(), Align2::LEFT_CENTER, info, FontId::monospace(11.0), TEXT);
-        painter.text(rect.right_center(), Align2::RIGHT_CENTER, &self.status, FontId::proportional(12.0), ACCENT);
+        let sel = shared.selection().map_or("none".to_owned(), |r| format!("{} - {} ({})", fmt_time(r.start, rate), fmt_time(r.end, rate), fmt_time(r.len(), rate)));
+        let fields = [
+            ("SEL", sel),
+            ("LENGTH", fmt_time(len, rate)),
+            ("FORMAT", format!("{} Hz {}", rate, if channels == 1 { "mono" } else { "stereo" })),
+            ("PEAK", format!("{:.1} dB", gain_to_db(peak))),
+        ];
+        let mut x = rect.left() + 4.0;
+        for (label, value) in fields {
+            let l = painter.layout_no_wrap(label.to_owned(), FontId::proportional(9.0), LABEL);
+            let v = painter.layout_no_wrap(value, FontId::monospace(11.0), TEXT);
+            let (lw, vw) = (l.size().x, v.size().x);
+            painter.galley(Pos2::new(x, rect.center().y - l.size().y * 0.5), l, LABEL);
+            painter.galley(Pos2::new(x + lw + 5.0, rect.center().y - v.size().y * 0.5), v, TEXT);
+            x += lw + vw + 22.0;
+        }
+        painter.text(rect.right_center() - Vec2::new(4.0, 0.0), Align2::RIGHT_CENTER, &self.status, FontId::proportional(12.0), ACCENT);
     }
 }
 
@@ -1311,6 +1761,15 @@ fn start_name(s: StartParam) -> &'static str {
         StartParam::Now => "Now",
         StartParam::OnInput => "On input",
         StartParam::OnPlay => "On play",
+    }
+}
+
+fn p_fill(looping: bool) -> Color32 {
+    if looping {
+        // Matches the active button fill closely enough to read as a gap in the outline.
+        lerp_colour(PANEL, ACCENT, 0.2)
+    } else {
+        PANEL
     }
 }
 
@@ -1374,5 +1833,34 @@ mod tests {
         let lanes = build_lanes(&s, 0.0, 2.0, 8);
         assert_eq!(lanes[0].len(), 8);
         assert!((lanes[0][2].0 - 0.5).abs() < 1e-6 && lanes[0][2].0 == lanes[0][2].1);
+    }
+
+    #[test]
+    fn overview_window_fractions_and_centring() {
+        assert_eq!(window_fractions(250.0, 500.0, 1000), (0.25, 0.75));
+        assert_eq!(window_fractions(0.0, 5000.0, 1000), (0.0, 1.0));
+        assert_eq!(view_start_for_centre(500.0, 200.0, 1000), 400.0);
+        assert_eq!(view_start_for_centre(10.0, 200.0, 1000), 0.0);
+        assert_eq!(view_start_for_centre(990.0, 200.0, 1000), 800.0);
+    }
+
+    #[test]
+    fn db_grid_amplitudes() {
+        assert!((db_amp(0.0) - 1.0).abs() < 1e-6);
+        assert!((db_amp(-6.0) - 0.501).abs() < 1e-3);
+        assert!((db_amp(-20.0) - 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn frequency_ticks_rise_and_stay_inside_the_axis() {
+        for natural in [true, false] {
+            let ticks = freq_ticks(natural, 30.0, 24_000.0);
+            assert!(ticks.len() >= 6);
+            assert!(ticks.windows(2).all(|w| w[0].0 < w[1].0));
+            assert!(ticks.iter().all(|t| t.0 > 0.0 && t.0 < 1.0));
+        }
+        assert_eq!(fmt_hz(1000.0), "1 kHz");
+        assert_eq!(fmt_hz(500.0), "500 Hz");
+        assert!(freq_ticks(true, 30.0, 11_025.0).iter().all(|t| t.1 != "20 kHz"));
     }
 }
