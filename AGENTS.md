@@ -18,7 +18,7 @@ Check changes to the editor in the standalone or a host, since the tests only co
 - `src/engine.rs`: `Shared` (what the audio thread and editor share), the `Ring`, the `Project` and the audio thread's `Engine` for recording and playback (ADRs 0004, 0005).
 - `src/files.rs`: WAV files in and out, and `Store`/`SavedProject`, the sample saved with the session (ADR 0006).
 - `src/spectro.rs`: the FFT and the spectrogram (ADR 0007).
-- `src/lib.rs`: parameters and the plugin. `src/editor.rs`: the window, the commands (`Cmd`) that menus, buttons and keys all send, and the helpers for markers and regions.
+- `src/lib.rs`: parameters and the plugin. `src/editor.rs`: the window, laid out as rows (ADR 0014), the commands (`Cmd`) that menus, buttons and keys all send (ADR 0013), and the helpers for markers and regions (ADR 0015).
 
 ## Rules the code depends on
 
