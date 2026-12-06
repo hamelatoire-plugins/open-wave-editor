@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Open Wave Editor: a free wave editor and recorder plugin</title>
+  A free, open-source wave editor and recorder plugin: record, edit, slice and play back audio with a waveform and spectrogram view, in VST3 and CLAP formats for Windows, macOS and Linux, plus an Audio Unit on macOS.">
+  <meta property="og:title" content="Open Wave Editor">
+  A free, open-source wave editor and recorder plugin: record, edit, slice and play back audio with a waveform and spectrogram view, in VST3 and CLAP formats for Windows, macOS and Linux, plus an Audio Unit on macOS.">
+  <meta property="og:image" content="screenshots/plugin.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="wrap top">
+    <a class="brand" href="./"><span class="brand-mark" aria-hidden="true"></span>Open Wave Editor</a>
+    <nav>
+      <a class="hub" href="https://hamelatoire-plugins.github.io/">&larr; All plugins</a>
+      <a href="#features">Features</a>
+      <a href="#download">Download</a>
+      <a href="https://github.com/hamelatoire-plugins/open-wave-editor">GitHub</a>
+    </nav>
+  </header>
+
+  <main>
+    <div class="wrap hero">
+      <div>
+        <h1>Open Wave Editor</h1>
+        <p class="lede">A free wave editor for your DAW, in the spirit of Edison. Record what comes in, edit it,
+          see it as a waveform or a spectrogram, slice it at the hits and play it back, all inside the plugin.</p>
+        <ul class="tags">
+          <li>VST3</li>
+          <li>CLAP</li>
+          <li>Audio Unit</li>
+          <li>Windows</li>
+          <li>macOS</li>
+          <li>Linux</li>
+          <li>Free and open source (GPL)</li>
+        </ul>
+        <div class="actions">
+          <a class="button primary" href="#download">Download</a>
+          <a class="button" href="https://github.com/hamelatoire-plugins/open-wave-editor">Source on GitHub</a>
+        </div>
+      </div>
+      <figure class="shot">
+        <img src="screenshots/dual.png" width="1612" height="986"
+             alt="Open Wave Editor: a stereo waveform with two markers and a selection above a spectrogram of the same audio, with input meters on the right">
+        <figcaption>The dual view: waveform above, spectrogram below</figcaption>
+      </figure>
+    </div>
+
+    <section id="features">
+      <div class="wrap">
+        <h2>What it does</h2>
+        <p class="sub">Record, edit and play back, in the plugin.</p>
+        <div class="grid">
+          <div class="card">
+            <h3>Record three ways</h3>
+            <p>Now, when the input crosses a threshold you drag on the meter (with a quarter second of pre-roll), or while the host plays. Append takes, and monitor or mute the input.</p>
+          </div>
+          <div class="card">
+            <h3>Edit with undo</h3>
+            <p>Cut, copy, paste insert, replace and mix, delete, clear, trim and insert silence. The clipboard works between instances.</p>
+          </div>
+          <div class="card">
+            <h3>Process</h3>
+            <p>Normalize, fades, reverse, polarity, DC offset, gain, change speed, gate, trim noise, swap channels and mono.</p>
+          </div>
+          <div class="card">
+            <h3>Waveform and spectrogram</h3>
+            <p>Zoom with the wheel, snap to zero crossings or markers, and look at a spectrogram with a natural frequency scale.</p>
+          </div>
+          <div class="card">
+            <h3>Slice and export</h3>
+            <p>Add markers, auto-slice at every hit, double-click a region to select it, and export every region as a WAV file.</p>
+          </div>
+          <div class="card">
+            <h3>Play, loop, follow the host</h3>
+            <p>Play or loop the selection, or let the host&rsquo;s transport start and stop the sample.</p>
+          </div>
+          <div class="card">
+            <h3>WAV in and out</h3>
+            <p>Load a WAV file, save all or the selection as 16-bit, 24-bit or 32-bit float.</p>
+          </div>
+          <div class="card">
+            <h3>Saved with your project</h3>
+            <p>The audio and markers go into the session, up to about six minutes of stereo.</p>
+          </div>
+          <div class="card">
+            <h3>Free, for good</h3>
+            <p>Licensed GPL-3.0-or-later. Read it, build it, change it.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="formats">
+      <div class="wrap">
+        <h2>Formats</h2>
+        <p class="sub">All three formats run the same editor.</p>
+        <div class="grid">
+          <div class="card">
+            <h3>VST3</h3>
+            <p>For most DAWs: Ableton Live, Cubase, Studio One, Reaper, FL Studio, Bitwig and more.</p>
+          </div>
+          <div class="card">
+            <h3>CLAP</h3>
+            <p>For DAWs with CLAP support, such as Bitwig, Reaper and Studio One.</p>
+          </div>
+          <div class="card">
+            <h3>Audio Unit</h3>
+            <p>For Logic Pro and GarageBand on macOS, which only load Audio Units.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="download">
+      <div class="wrap">
+        <h2>Download</h2>
+        <p class="sub">Every download comes from the
+          <a href="https://github.com/hamelatoire-plugins/open-wave-editor/releases/latest">latest release on GitHub</a>.</p>
+
+        <!--
+          Each link with data-asset points at releases/latest/download/<asset>, so it works with
+          no script. download.js checks the latest release: if there isn't one, the links fall
+          back to the releases page; if there is, links to files it doesn't have are hidden, and
+          links with data-asset-pattern (file names that carry the version) are filled in.
+          A link with data-fallback stays, pointing at the latest release page, when the file
+          isn't found.
+        -->
+        <div class="grid">
+          <div class="card platform">
+            <h3>Windows <small>64-bit</small></h3>
+            <ul class="files">
+              <li>
+                <a data-asset-pattern="-windows-setup\.exe$" data-fallback
+                   href="https://github.com/hamelatoire-plugins/open-wave-editor/releases/latest">
+                  <strong>Installer</strong><span>Installs the VST3 and CLAP plugins</span></a>
+              </li>
+              <li>
+                <a data-asset="open-wave-editor-plugins-windows.zip"
+                   href="https://github.com/hamelatoire-plugins/open-wave-editor/releases/latest/download/open-wave-editor-plugins-windows.zip">
+                  <strong>VST3 and CLAP</strong><span>open-wave-editor-plugins-windows.zip</span></a>
+              </li>
+            </ul>
+          </div>
+          <div class="card platform">
+            <h3>macOS <small>Apple Silicon and Intel</small></h3>
+            <ul class="files">
+              <li>
+                <a data-asset-pattern="-macos\.pkg$"
+                   href="https://github.com/hamelatoire-plugins/open-wave-editor/releases/latest">
+                  <strong>Installer</strong><span>Installs the VST3, CLAP and Audio Unit plugins</span></a>
+              </li>
+              <li>
+                <a data-asset="open-wave-editor-plugins-macos-universal.zip"
+                   href="https://github.com/hamelatoire-plugins/open-wave-editor/releases/latest/download/open-wave-editor-plugins-macos-universal.zip">
+                  <strong>VST3, CLAP and Audio Unit</strong><span>open-wave-editor-plugins-macos-universal.zip</span></a>
+              </li>
+            </ul>
+          </div>
+          <div class="card platform">
+            <h3>Linux <small>x86-64</small></h3>
+            <ul class="files">
+              <li>
+                <a data-asset="open-wave-editor-plugins-linux.zip"
+                   href="https://github.com/hamelatoire-plugins/open-wave-editor/releases/latest/download/open-wave-editor-plugins-linux.zip">
+                  <strong>VST3 and CLAP</strong><span>open-wave-editor-plugins-linux.zip</span></a>
+              </li>
+            </ul>
+          </div>
+        </div>
+
+        <p class="release-note" id="release-note">Can't find your file? See
+          <a href="https://github.com/hamelatoire-plugins/open-wave-editor/releases">all releases</a>.</p>
+
+        <div class="install">
+          <h3>Installing the plugins</h3>
+          <p>On Windows and macOS, the installers put the plugins in the right folders for you. Otherwise,
+            unzip and copy the <code>.vst3</code> and <code>.clap</code> bundles into your plugin
+            folders, then rescan plugins in your DAW. On macOS, the Audio Unit
+            (<code>.component</code>) goes in <code>~/Library/Audio/Plug-Ins/Components</code>.</p>
+          <table>
+            <thead>
+              <tr><th>System</th><th>VST3</th><th>CLAP</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>Windows</td><td><code>C:\Program Files\Common Files\VST3</code></td><td><code>C:\Program Files\Common Files\CLAP</code></td></tr>
+              <tr><td>macOS</td><td><code>~/Library/Audio/Plug-Ins/VST3</code></td><td><code>~/Library/Audio/Plug-Ins/CLAP</code></td></tr>
+              <tr><td>Linux</td><td><code>~/.vst3</code></td><td><code>~/.clap</code></td></tr>
+            </tbody>
+          </table>
+          <p>The macOS zips aren't signed, so macOS blocks them at first. After copying them,
+            clear the quarantine flag with <code>xattr -dr com.apple.quarantine</code> on each
+            bundle.</p>
+          <p>The macOS installer isn't signed yet either. On macOS 15 and later, open it once,
+            then choose Open Anyway under System Settings → Privacy &amp; Security. On earlier
+            versions, Control-click it and choose Open.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      Open Wave Editor is free software under the
+      <a href="https://github.com/hamelatoire-plugins/open-wave-editor/blob/main/COPYING">GPL-3.0-or-later</a>.
+      Source, issues and build instructions are on
+      <a href="https://github.com/hamelatoire-plugins/open-wave-editor">GitHub</a>.
+      It's one of the free <a href="https://hamelatoire-plugins.github.io/">Hamelatoire audio plugins</a>.
+      VST is a trademark of Steinberg Media Technologies GmbH.
+    </div>
+  </footer>
+
+  <script src="download.js" defer></script>
+</body>
+</html>
