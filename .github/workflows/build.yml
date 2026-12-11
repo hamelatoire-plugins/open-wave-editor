@@ -33,7 +33,7 @@ jobs:
       release: ${{ steps.next.outputs.release }}
       build: ${{ steps.changes.outputs.build }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -103,7 +103,7 @@ jobs:
     name: Build ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: needs.version.outputs.build == 'true'
 
       - name: Install Linux dependencies
@@ -158,7 +158,7 @@ jobs:
           killall -9 AudioComponentRegistrar 2>/dev/null || true
           auval -v aufx Wved Hmlt
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: needs.version.outputs.build == 'true'
         with:
           name: open-wave-editor-plugins-${{ matrix.name }}
@@ -210,7 +210,7 @@ jobs:
           [[ $(pkgutil --pkgs="$ids" | wc -l) -eq $(ls target/macos/packages | wc -l) ]] ||
             { echo "::error::Not every package left a receipt"; exit 1; }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: needs.version.outputs.build == 'true' && runner.os == 'macOS'
         with:
           name: open-wave-editor-installer-macos
@@ -224,7 +224,7 @@ jobs:
           choco install innosetup -y --no-progress
           ./installer/windows/build.ps1
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: needs.version.outputs.build == 'true' && runner.os == 'Windows'
         with:
           name: open-wave-editor-installer-windows
@@ -239,7 +239,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
 
