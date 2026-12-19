@@ -98,6 +98,8 @@ jobs:
         include:
           - { name: windows, os: windows-latest }
           - { name: linux, os: ubuntu-22.04 }
+          # ARM64 Linux (Raspberry Pi, Asahi Linux, ARM laptops), on GitHub's ARM runner.
+          - { name: linux-arm64, os: ubuntu-22.04-arm }
           # Built for both Apple Silicon and Intel, then joined into one universal bundle.
           - { name: macos-universal, os: macos-latest }
     name: Build ${{ matrix.name }}
