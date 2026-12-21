@@ -24,7 +24,7 @@ jobs:
   # the next patch version.
   version:
     name: Version
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux-orbstack]
     permissions:
       contents: read
       pull-requests: read
@@ -97,11 +97,11 @@ jobs:
       matrix:
         include:
           - { name: windows, os: windows-latest }
-          - { name: linux, os: ubuntu-22.04 }
-          # ARM64 Linux (Raspberry Pi, Asahi Linux, ARM laptops), on GitHub's ARM runner.
-          - { name: linux-arm64, os: ubuntu-22.04-arm }
+          - { name: linux, os: [self-hosted, linux-orbstack] }
+          # ARM64 Linux (Raspberry Pi, Asahi Linux, ARM laptops), on the org's arm64 OrbStack VM.
+          - { name: linux-arm64, os: [self-hosted, linux-orbstack-arm64] }
           # Built for both Apple Silicon and Intel, then joined into one universal bundle.
-          - { name: macos-universal, os: macos-latest }
+          - { name: macos-universal, os: [self-hosted, macos-native] }
     name: Build ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     steps:
@@ -181,6 +181,10 @@ jobs:
         run: |
           pkg=$(ls target/installer/*-macos.pkg)
           installer -pkginfo -pkg "$pkg"
+          if ! sudo -n true 2>/dev/null; then
+            echo "::notice::No passwordless sudo on this runner: the package was checked without installing it"
+            exit 0
+          fi
           ids='com\.hamelatoire\.open-wave-editor\..*'
           cat > "$RUNNER_TEMP/changes.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
@@ -237,7 +241,7 @@ jobs:
     name: Release
     if: needs.version.outputs.release == 'true'
     needs: [version, build]
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux-orbstack]
     permissions:
       contents: write
     steps:
