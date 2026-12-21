@@ -150,9 +150,10 @@ jobs:
           fi
 
       # Logic and GarageBand only load Audio Units, so macOS also gets the CLAP wrapped as an AU.
+      # macOS 11 at least: current Xcode's libc++ refuses to build clap-wrapper for 10.13.
       - name: Build the Audio Unit
         if: needs.version.outputs.build == 'true' && runner.os == 'macOS'
-        run: MACOSX_DEPLOYMENT_TARGET=10.13 ./au/build.sh
+        run: MACOSX_DEPLOYMENT_TARGET=11.0 ./au/build.sh
 
       # auval is Apple's own check, the one Logic runs before it lists an Audio Unit.
       - name: Validate the Audio Unit
